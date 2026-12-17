@@ -1,0 +1,102 @@
+﻿import { z } from "zod";
+
+const ALLOWED_DOMAIN_SUFFIXES = [
+  "youtube.com",
+  "youtu.be",
+  "tiktok.com",
+  "instagram.com",
+  "facebook.com",
+  "fb.watch",
+  "fb.com",
+  "snapchat.com",
+  "twitch.tv",
+  "linkedin.com",
+];
+
+function isAllowedPlatformHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/\.$/, "");
+  return ALLOWED_DOMAIN_SUFFIXES.some(
+    (domain) => host === domain || host.endsWith(`.${domain}`)
+  );
+}
+
+const UrlSchema = z
+  .string()
+  .trim()
+  .min(1, "Please enter a video link.")
+  .max(2048, "URL is too long.")
+  .refine((val) => {
+    try {
+      const parsed = new URL(val);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        return false;
+      }
+      return isAllowedPlatformHost(parsed.hostname);
+    } catch {
+      return false;
+    }
+  }, "Only YouTube, TikTok, Instagram, Facebook, Snapchat, Twitch, and LinkedIn links are supported.");
+
+export function validateVideoUrl(rawUrl: unknown): string {
+  return UrlSchema.parse(rawUrl);
+}
+
+export function sanitizeDownloadFilename(title: string, ext: string): string {
+  const safeBase =
+    (title || "video")
+      .replace(/[<>:"/\\|?*\x00-\x1F]/g, "")
+      .replace(/\s+/g, "_")
+      .slice(0, 80)
+      .replace(/^_+|_+$/g, "") || "video";
+
+  const safeExt =
+    (ext || "mp4")
+      .replace(/[^a-zA-Z0-9]/g, "")
+      .toLowerCase()
+      .slice(0, 8) || "mp4";
+
+  return `${safeBase}.${safeExt}`;
+}
+
+export function mapYtDlpError(stderr: string): { status: number; message: string } {
+  const lower = (stderr || "").toLowerCase();
+
+  if (
+    lower.includes("could not resolve host") ||
+    lower.includes("domain name not found") ||
+    lower.includes("name or service not known") ||
+    lower.includes("failed to resolve")
+  ) {
+    return {
+      status: 502,
+      message:
+        "Network/DNS lookup failed for this platform. Please check your internet connection.",
+    };
+  }
+
+  if (lower.includes("private video") || lower.includes("sign in") || lower.includes("login")) {
+    return {
+      status: 403,
+      message: "This video is private or requires login and cannot be downloaded.",
+    };
+  }
+
+  if (lower.includes("drm") || lower.includes("widevine") || lower.includes("protected")) {
+    return {
+      status: 422,
+      message: "DRM-protected streams are not supported.",
+    };
+  }
+
+  if (lower.includes("unsupported url")) {
+    return {
+      status: 400,
+      message: "This video link format is not supported.",
+    };
+  }
+
+  return {
+    status: 500,
+    message: "Could not fetch video from this link. Make sure the video is public.",
+  };
+}

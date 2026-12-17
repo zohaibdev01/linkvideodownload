@@ -1,0 +1,68 @@
+﻿import fs from "fs";
+import path from "path";
+
+const localAppData = process.env.LOCALAPPDATA;
+
+const CANDIDATE_PATHS = [
+  process.env.YTDLP_PATH,
+  "/usr/local/bin/yt-dlp",
+  "/usr/bin/yt-dlp",
+  localAppData
+    ? path.join(localAppData, "Microsoft", "WinGet", "Links", "yt-dlp.exe")
+    : null,
+  "C:\\ProgramData\\chocolatey\\bin\\yt-dlp.exe",
+  "C:\\yt-dlp\\yt-dlp.exe",
+].filter((value): value is string => Boolean(value && value.trim()));
+
+function findInWinGetPackages(): string | null {
+  if (!localAppData) return null;
+
+  const packageRoot = path.join(
+    localAppData,
+    "Microsoft",
+    "WinGet",
+    "Packages"
+  );
+
+  if (!fs.existsSync(packageRoot)) return null;
+
+  try {
+    const entries = fs.readdirSync(packageRoot, { withFileTypes: true });
+
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !entry.name.toLowerCase().includes("yt-dlp")) {
+        continue;
+      }
+
+      const folder = path.join(packageRoot, entry.name);
+      const direct = path.join(folder, "yt-dlp.exe");
+
+      if (fs.existsSync(direct)) return direct;
+
+      // WinGet package versions sometimes place the executable one level down.
+      for (const child of fs.readdirSync(folder, { withFileTypes: true })) {
+        if (!child.isDirectory()) continue;
+
+        const nested = path.join(folder, child.name, "yt-dlp.exe");
+        if (fs.existsSync(nested)) return nested;
+      }
+    }
+  } catch {
+    return null;
+  }
+
+  return null;
+}
+
+export function resolveYtDlpBinary(): string {
+  for (const candidate of CANDIDATE_PATHS) {
+    if (candidate && fs.existsSync(candidate)) return candidate;
+  }
+
+  const wingetExecutable = findInWinGetPackages();
+  if (wingetExecutable) return wingetExecutable;
+
+  // Allows normal PATH resolution when yt-dlp was installed with pip,
+  // Scoop, Chocolatey, Winget, or a system package manager.
+  return process.platform === "win32" ? "yt-dlp.exe" : "yt-dlp";
+}

@@ -1,0 +1,24 @@
+# linkvideodownload
+
+> linkvideodownload is a free, browser-based online video and audio downloader for publicly accessible links from YouTube, TikTok, Instagram, Facebook, Snapchat, Twitch, LinkedIn, and X (Twitter).
+
+## Key Facts (Verified Specifications)
+- Price: Free ($0, no account required)
+- Supported Platforms: 8 (YouTube, TikTok, Instagram, Facebook, Snapchat, Twitch, LinkedIn, X/Twitter)
+- Supported Video Formats: MP4 (1080p Full HD, 720p HD, 480p SD, 360p, Best Available)
+- Supported Audio Formats: MP3, M4A, Opus (Audio-only extraction)
+- Maximum File Size: 500 MB per download
+- Download Engine: Concurrent fragment downloading (8x) with live MB, percentage, ETA, and MB/s progress tracking
+- Metadata Caching: 10-minute in-memory cache for faster repeated lookups
+- Persistent Server Storage: None (temporary processing files are deleted immediately after transfer completes)
+- Unsupported Content: Private accounts, login-only pages, paywalled media, and DRM-protected streams
+- Compatibility: Desktop and mobile web browsers (Android, iOS, Windows, macOS, Linux)
+
+## Important Pages
+- Home & Downloader: https://linkvideodownload.com/
+- About Us: https://linkvideodownload.com/about
+- Contact Us: https://linkvideodownload.com/contact
+- Privacy Policy: https://linkvideodownload.com/privacy
+- Terms and Conditions: https://linkvideodownload.com/terms
+- Disclaimer: https://linkvideodownload.com/disclaimer
+- DMCA Policy: https://linkvideodownload.com/dmca

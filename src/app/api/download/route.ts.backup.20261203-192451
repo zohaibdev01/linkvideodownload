@@ -1,0 +1,323 @@
+﻿import { NextRequest, NextResponse } from "next/server";
+import { spawn } from "child_process";
+import { createReadStream } from "fs";
+import { mkdtemp, readdir, rm, stat } from "fs/promises";
+import os from "os";
+import path from "path";
+import { Readable } from "stream";
+import {
+  validateVideoUrl,
+  mapYtDlpError,
+  sanitizeDownloadFilename,
+} from "@/lib/ytdlp-helpers";
+import { resolveYtDlpBinary } from "@/lib/ytdlp-binary";
+import {
+  acquireYtDlpSlot,
+  buildCommonYtDlpArgs,
+  releaseYtDlpSlot,
+  sanitizeBrowserCookieSource,
+  resolveDownloadFormatSelector,
+  YTDLP_DOWNLOAD_TIMEOUT_MS,
+} from "@/lib/ytdlp-options";
+import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+const MAX_DOWNLOAD_BYTES = 500 * 1024 * 1024;
+const AUDIO_EXTENSIONS = new Set(["mp3", "m4a", "opus", "wav", "flac"]);
+
+type ProcessResult = {
+  code: number | null;
+  stderr: string;
+  timedOut: boolean;
+  cancelled: boolean;
+  spawnError?: string;
+};
+
+function runYtDlp(
+  binary: string,
+  args: string[],
+  signal: AbortSignal
+): Promise<ProcessResult> {
+  return new Promise((resolve) => {
+    const child = spawn(binary, args, {
+      stdio: ["ignore", "ignore", "pipe"],
+      windowsHide: true,
+    });
+
+    let stderr = "";
+    let settled = false;
+    let timedOut = false;
+    let cancelled = false;
+
+    const finish = (result: ProcessResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      resolve(result);
+    };
+
+    const onAbort = () => {
+      cancelled = true;
+      child.kill("SIGKILL");
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGKILL");
+    }, YTDLP_DOWNLOAD_TIMEOUT_MS);
+
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (stderr.length < 65_536) {
+        stderr += chunk.toString("utf8").slice(0, 65_536 - stderr.length);
+      }
+    });
+
+    child.on("error", (error) => {
+      finish({
+        code: null,
+        stderr,
+        timedOut,
+        cancelled,
+        spawnError: error.message,
+      });
+    });
+
+    child.on("close", (code) => {
+      finish({ code, stderr, timedOut, cancelled });
+    });
+  });
+}
+
+function contentDisposition(filename: string): string {
+  const asciiFallback = filename
+    .normalize("NFKD")
+    .replace(/[^\x20-\x7E]/g, "_")
+    .replace(/["\\;]/g, "_");
+
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(filename)}`;
+}
+
+export async function GET(req: NextRequest) {
+  const ip = getClientIp(req);
+  const rate = checkRateLimit(`download:${ip}`, 8, 60_000);
+
+  if (!rate.allowed) {
+    return NextResponse.json(
+      { error: "Too many download requests. Please wait a moment." },
+      {
+        status: 429,
+        headers: { "Retry-After": String(rate.retryAfterSec) },
+      }
+    );
+  }
+
+  const params = req.nextUrl.searchParams;
+  let targetUrl: string;
+
+  try {
+    targetUrl = validateVideoUrl(params.get("url"));
+  } catch (error: unknown) {
+    const message =
+      error && typeof error === "object" && "errors" in error
+        ? String((error as { errors?: Array<{ message?: string }> }).errors?.[0]?.message || "Unsupported or invalid media URL.")
+        : "Unsupported or invalid media URL.";
+    return NextResponse.json({ error: message }, { status: 400 });
+  }
+
+  let format;
+  try {
+    format = resolveDownloadFormatSelector(params.get("format_id"));
+  } catch (error: unknown) {
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : "Invalid format selection." },
+      { status: 400 }
+    );
+  }
+
+  const rawExt = (params.get("ext") || (format.isAudio ? "m4a" : "mp4"))
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "");
+
+  const audioExt = AUDIO_EXTENSIONS.has(rawExt) ? rawExt : "m4a";
+  const isAudio = format.isAudio;
+  const browserCookie = sanitizeBrowserCookieSource(params.get("browser"));
+
+  if (!acquireYtDlpSlot()) {
+    return NextResponse.json(
+      { error: "The server is busy with active downloads. Please try again shortly." },
+      { status: 503 }
+    );
+  }
+
+  let tempDirectory: string | null = null;
+  let responseStreaming = false;
+
+  try {
+    tempDirectory = await mkdtemp(path.join(os.tmpdir(), "streamvault-"));
+    const outputTemplate = path.join(tempDirectory, "media.%(ext)s");
+
+    const args = [
+      ...buildCommonYtDlpArgs(targetUrl, browserCookie),
+      "--no-progress",
+      "--no-part",
+      "--no-overwrites",
+      "--max-filesize",
+      `${Math.floor(MAX_DOWNLOAD_BYTES / (1024 * 1024))}M`,
+      "--format",
+      format.selector,
+      "--output",
+      outputTemplate,
+    ];
+
+    if (isAudio) {
+      args.push(
+        "--extract-audio",
+        "--audio-format",
+        audioExt,
+        "--audio-quality",
+        "0"
+      );
+    } else {
+      // YouTube commonly provides video and audio as separate streams.
+      // yt-dlp uses FFmpeg to merge them into a single MP4 file.
+      args.push("--merge-output-format", "mp4");
+    }
+
+    args.push("--", targetUrl);
+
+    const result = await runYtDlp(resolveYtDlpBinary(), args, req.signal);
+
+    if (result.cancelled || req.signal.aborted) {
+      return NextResponse.json({ error: "Download cancelled." }, { status: 499 });
+    }
+
+    if (result.timedOut) {
+      return NextResponse.json(
+        { error: "The download timed out. Try a shorter video or another quality." },
+        { status: 504 }
+      );
+    }
+
+    if (result.spawnError) {
+      return NextResponse.json(
+        { error: `Could not start yt-dlp: ${result.spawnError}` },
+        { status: 500 }
+      );
+    }
+
+    if (result.code !== 0) {
+      const mapped = mapYtDlpError(result.stderr);
+      return NextResponse.json({ error: mapped.message }, { status: mapped.status });
+    }
+
+    const entries = await readdir(tempDirectory);
+    const mediaFiles = entries.filter((entry) =>
+      /^media\.[a-z0-9]{1,8}$/i.test(entry)
+    );
+
+    if (mediaFiles.length !== 1) {
+      return NextResponse.json(
+        {
+          error:
+            "yt-dlp completed but did not produce one downloadable media file. Try another quality.",
+        },
+        { status: 502 }
+      );
+    }
+
+    const filePath = path.join(tempDirectory, mediaFiles[0]);
+    const fileStats = await stat(filePath);
+
+    if (!fileStats.isFile() || fileStats.size <= 0) {
+      return NextResponse.json(
+        { error: "The downloaded media file is empty." },
+        { status: 502 }
+      );
+    }
+
+    if (fileStats.size > MAX_DOWNLOAD_BYTES) {
+      return NextResponse.json(
+        { error: "This file exceeds the 500 MB download limit." },
+        { status: 413 }
+      );
+    }
+
+    const actualExt = path.extname(mediaFiles[0]).slice(1).toLowerCase();
+    const title = params.get("title") || "streamvault-media";
+    const filename = sanitizeDownloadFilename(
+      title,
+      isAudio ? audioExt : actualExt || "mp4"
+    );
+
+    const contentType = isAudio
+      ? audioExt === "mp3"
+        ? "audio/mpeg"
+        : audioExt === "wav"
+          ? "audio/wav"
+          : audioExt === "flac"
+            ? "audio/flac"
+            : audioExt === "opus"
+              ? "audio/opus"
+              : "audio/mp4"
+      : actualExt === "webm"
+        ? "video/webm"
+        : actualExt === "mkv"
+          ? "video/x-matroska"
+          : "video/mp4";
+
+    const nodeStream = createReadStream(filePath);
+    let streamCleaned = false;
+    const cleanupAfterStream = () => {
+      if (streamCleaned) return;
+      streamCleaned = true;
+      if (tempDirectory) void rm(tempDirectory, { recursive: true, force: true });
+      releaseYtDlpSlot();
+    };
+    nodeStream.once("close", cleanupAfterStream);
+    nodeStream.once("error", cleanupAfterStream);
+    responseStreaming = true;
+
+    const webStream = Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>;
+
+    // The temporary file is deleted when the response stream closes, including
+    // when the browser disconnects before the transfer finishes.
+    return new NextResponse(webStream, {
+      status: 200,
+      headers: {
+        "Content-Type": contentType,
+        "Content-Length": String(fileStats.size),
+        "Content-Disposition": contentDisposition(filename),
+        "Cache-Control": "no-store, no-cache, must-revalidate",
+        "X-Content-Type-Options": "nosniff",
+      },
+    });
+  } catch (error: unknown) {
+    return NextResponse.json(
+      {
+        error:
+          error instanceof Error
+            ? error.message
+            : "An unexpected download error occurred.",
+      },
+      { status: 500 }
+    );
+  } finally {
+    // Keep the concurrency slot until the browser finishes receiving the file.
+    // For every early-return/error path, clean up immediately here.
+    if (!responseStreaming) {
+      if (tempDirectory) {
+        await rm(tempDirectory, { recursive: true, force: true }).catch(() => undefined);
+      }
+      releaseYtDlpSlot();
+    }
+  }
+}

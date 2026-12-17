@@ -1,0 +1,299 @@
+﻿  import { NextRequest, NextResponse } from "next/server";
+  import { spawn } from "child_process";
+  import { resolveYtDlpBinary } from "@/lib/ytdlp-binary";
+  import {
+    acquireYtDlpSlot,
+    buildCommonYtDlpArgs,
+    releaseYtDlpSlot,
+    sanitizeBrowserCookieSource,
+  } from "@/lib/ytdlp-options";
+  import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
+
+  export const runtime = "nodejs";
+  export const dynamic = "force-dynamic";
+
+  const ALLOWED_HOSTS = new Set([
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "youtu.be",
+    "tiktok.com",
+    "www.tiktok.com",
+    "vm.tiktok.com",
+    "instagram.com",
+    "www.instagram.com",
+    "facebook.com",
+    "www.facebook.com",
+    "m.facebook.com",
+    "fb.watch",
+    "snapchat.com",
+    "www.snapchat.com",
+    "twitch.tv",
+    "www.twitch.tv",
+    "clips.twitch.tv",
+    "linkedin.com",
+    "www.linkedin.com",
+  ]);
+
+  function isSupportedMediaUrl(rawUrl: string): boolean {
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        return false;
+      }
+      return ALLOWED_HOSTS.has(parsed.hostname.toLowerCase());
+    } catch {
+      return false;
+    }
+  }
+
+  function sanitizeFilename(rawTitle: string, ext: string): string {
+    const cleanBase =
+      rawTitle
+        .replace(/[\\/:*?"<>|]+/g, "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 80) || "download";
+    const cleanExt =
+      (ext || "mp4").replace(/[^a-zA-Z0-9]/g, "").toLowerCase() || "mp4";
+    return `${cleanBase}.${cleanExt}`;
+  }
+
+  function mapFormatSelector(rawFormat: string | null): {
+    selectors: string[];
+    isAudio: boolean;
+  } {
+    const f = (rawFormat || "best").trim();
+
+    if (f === "audio-best") {
+      return {
+        selectors: ["bestaudio/best", "best"],
+        isAudio: true,
+      };
+    }
+
+    if (f.startsWith("bestaudio")) {
+      return {
+        selectors: ["bestaudio/best", "best"],
+        isAudio: true,
+      };
+    }
+
+    const heightMatch = f.match(/height<=\s*(\d{3,4})/i);
+    if (heightMatch) {
+      const h = Number(heightMatch[1]);
+      return {
+        selectors: [`best[height<=${h}]`, "best"],
+        isAudio: false,
+      };
+    }
+
+    return {
+      selectors: ["best"],
+      isAudio: false,
+    };
+  }
+
+  function buildYtDlpCommandArgs(
+    targetUrl: string,
+    browserCookie: string | null,
+    selector: string
+  ): string[] {
+    const rawCommon = buildCommonYtDlpArgs(targetUrl, browserCookie) as unknown;
+    const commonList = Array.isArray(rawCommon)
+      ? rawCommon.map((x) => String(x)).filter((x) => x !== targetUrl)
+      : [];
+
+    return [
+      ...commonList,
+      "--no-warnings",
+      "-f",
+      selector,
+      "-o",
+      "-",
+      targetUrl,
+    ];
+  }
+
+  function runYtDlpToBuffer(
+    binary: string,
+    targetUrl: string,
+    browserCookie: string | null,
+    selector: string,
+    signal: AbortSignal
+  ): Promise<{ ok: boolean; data: Buffer[]; errorMsg: string }> {
+    return new Promise((resolve) => {
+      const args = buildYtDlpCommandArgs(targetUrl, browserCookie, selector);
+
+      const child = spawn(binary, args, {
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+
+      const chunks: Buffer[] = [];
+      let stderrText = "";
+      let settled = false;
+
+      const finish = (result: { ok: boolean; data: Buffer[]; errorMsg: string }) => {
+        if (settled) return;
+        settled = true;
+        resolve(result);
+      };
+
+      const onAbort = () => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+        finish({ ok: false, data: [], errorMsg: "Download cancelled." });
+      };
+
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+
+      child.stderr?.on("data", (chunk: Buffer) => {
+        if (stderrText.length < 2000) {
+          stderrText += chunk.toString("utf8");
+        }
+      });
+
+      child.stdout?.on("data", (chunk: Buffer) => {
+        if (chunk && chunk.length > 0) {
+          chunks.push(Buffer.from(chunk));
+        }
+      });
+
+      child.on("error", (err) => {
+        signal.removeEventListener("abort", onAbort);
+        finish({
+          ok: false,
+          data: [],
+          errorMsg: err instanceof Error ? err.message : "Failed to run yt-dlp.",
+        });
+      });
+
+      child.on("close", (code) => {
+        signal.removeEventListener("abort", onAbort);
+        const totalBytes = chunks.reduce((sum, b) => sum + b.length, 0);
+        if (code === 0 && totalBytes > 0) {
+          finish({ ok: true, data: chunks, errorMsg: "" });
+        } else {
+          const cleanErr =
+            stderrText
+              .split("\n")
+              .map((line) => line.trim())
+              .filter(Boolean)
+              .slice(-2)
+              .join(" | ") || `yt-dlp exited with code ${code ?? "unknown"}`;
+          finish({ ok: false, data: [], errorMsg: cleanErr });
+        }
+      });
+    });
+  }
+
+  export async function GET(req: NextRequest) {
+    const ip = getClientIp(req);
+    const rate = checkRateLimit(`download:${ip}`, 25, 60_000);
+    if (!rate.allowed) {
+      return NextResponse.json(
+        { error: "Too many download requests. Please wait a moment." },
+        {
+          status: 429,
+          headers: { "Retry-After": String(rate.retryAfterSec) },
+        }
+      );
+    }
+
+    const searchParams = req.nextUrl.searchParams;
+    const targetUrl = (searchParams.get("url") || "").trim();
+    const rawFormatId = searchParams.get("format_id");
+    const rawTitle = searchParams.get("title") || "media";
+    const rawExt = searchParams.get("ext") || "mp4";
+
+    if (!targetUrl || !isSupportedMediaUrl(targetUrl)) {
+      return NextResponse.json(
+        { error: "Unsupported or invalid video URL." },
+        { status: 400 }
+      );
+    }
+
+    if (!acquireYtDlpSlot()) {
+      return NextResponse.json(
+        {
+          error:
+            "Server is busy with active downloads. Please try again in a few seconds.",
+        },
+        { status: 503 }
+      );
+    }
+
+    try {
+      const binary = resolveYtDlpBinary();
+      const browserCookie = sanitizeBrowserCookieSource(
+        searchParams.get("browser")
+      );
+      const { selectors, isAudio } = mapFormatSelector(rawFormatId);
+
+      let lastError = "Could not extract media stream.";
+      let collectedChunks: Buffer[] = [];
+
+      for (const sel of selectors) {
+        const attempt = await runYtDlpToBuffer(
+          binary,
+          targetUrl,
+          browserCookie,
+          sel,
+          req.signal
+        );
+        if (attempt.ok && attempt.data.length > 0) {
+          collectedChunks = attempt.data;
+          break;
+        }
+        lastError = attempt.errorMsg || lastError;
+        if (req.signal.aborted) {
+          return NextResponse.json({ error: "Download cancelled." }, { status: 499 });
+        }
+      }
+
+      if (collectedChunks.length === 0) {
+        return NextResponse.json(
+          { error: lastError },
+          { status: 502 }
+        );
+      }
+
+      const fullBuffer = Buffer.concat(collectedChunks);
+      const extToUse = isAudio
+        ? rawExt &&
+          ["mp3", "m4a", "webm", "opus", "aac", "ogg"].includes(
+            rawExt.toLowerCase()
+          )
+          ? rawExt.toLowerCase()
+          : "m4a"
+        : rawExt;
+
+      const filename = sanitizeFilename(rawTitle, extToUse);
+      const contentType = isAudio ? "audio/mp4" : "video/mp4";
+
+      return new NextResponse(fullBuffer, {
+        status: 200,
+        headers: {
+          "Content-Type": contentType,
+          "Content-Length": String(fullBuffer.length),
+          "Content-Disposition": `attachment; filename="${filename}"`,
+          "Cache-Control": "no-store",
+        },
+      });
+    } catch (err: any) {
+      return NextResponse.json(
+        { error: err?.message || "Failed to download media." },
+        { status: 500 }
+      );
+    } finally {
+      releaseYtDlpSlot();
+    }
+  }

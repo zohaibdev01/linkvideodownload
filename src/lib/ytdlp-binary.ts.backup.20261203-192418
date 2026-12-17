@@ -1,0 +1,43 @@
+﻿import fs from "fs";
+import path from "path";
+
+const localAppData = process.env.LOCALAPPDATA;
+const CANDIDATE_PATHS = [
+  process.env.YTDLP_PATH,
+  "/usr/local/bin/yt-dlp",
+  "/usr/bin/yt-dlp",
+  localAppData ? path.join(localAppData, "Microsoft", "WinGet", "Links", "yt-dlp.exe") : null,
+  "C:\\ProgramData\\chocolatey\\bin\\yt-dlp.exe",
+  "C:\\yt-dlp\\yt-dlp.exe",
+].filter((p): p is string => Boolean(p && p.trim().length > 0));
+
+function findInWinGetPackages(): string | null {
+  if (!localAppData) return null;
+  const pkgRoot = path.join(localAppData, "Microsoft", "WinGet", "Packages");
+  if (!fs.existsSync(pkgRoot)) return null;
+
+  try {
+    const entries = fs.readdirSync(pkgRoot, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isDirectory() && entry.name.toLowerCase().includes("yt-dlp")) {
+        const candidate = path.join(pkgRoot, entry.name, "yt-dlp.exe");
+        if (fs.existsSync(candidate)) return candidate;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function resolveYtDlpBinary(): string {
+  for (const candidate of CANDIDATE_PATHS) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  const wingetExe = findInWinGetPackages();
+  if (wingetExe) return wingetExe;
+
+  return process.platform === "win32" ? "yt-dlp.exe" : "yt-dlp";
+}

@@ -1,0 +1,12 @@
+{
+  "name": "linkvideodownload — Online Video Downloader",
+  "short_name": "linkvideodownload",
+  "description": "Fast, mobile-friendly online video and audio downloader for public links from YouTube, TikTok, Instagram, Facebook, Snapchat, Twitch, and LinkedIn.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#4f46e5",
+  "icons": [
+    { "src": "/logo.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}
