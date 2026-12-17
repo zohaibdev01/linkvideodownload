@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from "next/server";
+﻿import { NextRequest, NextResponse } from "next/server";
 import { spawn } from "child_process";
 import { createReadStream } from "fs";
 import { mkdtemp, readdir, rm, stat } from "fs/promises";
@@ -33,7 +33,7 @@ const AUDIO_EXTENSIONS = new Set(["mp3", "m4a", "opus", "wav", "flac"]);
 
 function runYtDlp(binary: string, args: string[], signal: AbortSignal, jobId: string | null) {
   return new Promise<{ code: number | null; stderr: string; timedOut: boolean; cancelled: boolean; spawnError?: string }>((resolve) => {
-    const child = spawn(binary, args, { stdio: ["ignore", jobId ? "pipe" : "ignore", "pipe"], windowsHide: true, env: { ...process.env, PYTHONUNBUFFERED: "1" }, env: { ...process.env, PYTHONUNBUFFERED: "1" } });
+    const child = spawn(binary, args, { stdio: ["ignore", jobId ? "pipe" : "ignore", "pipe"], windowsHide: true, env: { ...process.env, PYTHONUNBUFFERED: "1" } });
     let stderr = "";
     let stdoutRemainder = "";
     let stderrRemainder = "";
@@ -62,7 +62,7 @@ function runYtDlp(binary: string, args: string[], signal: AbortSignal, jobId: st
       });
     }
 
-    child.stderr.on("data", (chunk: Buffer) => {
+    child.stderr?.on("data", (chunk: Buffer) => {
       const text = chunk.toString("utf8");
       if (stderr.length < 65_536) stderr += text.slice(0, 65_536 - stderr.length);
       if (jobId) {
@@ -255,3 +255,4 @@ export async function GET(req: NextRequest) {
     }
   }
 }
+

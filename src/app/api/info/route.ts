@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from "next/server";
+﻿import { NextRequest, NextResponse } from "next/server";
 import { spawn } from "child_process";
 import { validateVideoUrl, mapYtDlpError } from "@/lib/ytdlp-helpers";
 import { resolveYtDlpBinary } from "@/lib/ytdlp-binary";
@@ -66,9 +66,9 @@ function getCachedInfo(cacheKey: string): InfoPayload | null {
 function setCachedInfo(cacheKey: string, payload: InfoPayload) {
   const now = Date.now();
   if (infoCache.size >= MAX_CACHE_ENTRIES) {
-    for (const [k, v] of infoCache.entries()) {
+    infoCache.forEach((v, k) => {
       if (v.expiresAt <= now) infoCache.delete(k);
-    }
+    });
     if (infoCache.size >= MAX_CACHE_ENTRIES) {
       const oldest = infoCache.keys().next().value;
       if (oldest) infoCache.delete(oldest);

@@ -1,4 +1,4 @@
-export type DownloadStage = "preparing" | "downloading" | "merging" | "streaming" | "done" | "error";
+﻿export type DownloadStage = "preparing" | "downloading" | "merging" | "streaming" | "done" | "error";
 
 export interface DownloadJobProgress {
   stage: DownloadStage;
@@ -21,9 +21,9 @@ const MAX_JOBS = 500;
 const jobs = new Map<string, DownloadJobProgress>();
 
 function pruneJobs(now: number) {
-  for (const [id, job] of jobs.entries()) {
+  jobs.forEach((job, id) => {
     if (now - job.updatedAt > JOB_TTL_MS) jobs.delete(id);
-  }
+  });
   while (jobs.size > MAX_JOBS) {
     const oldest = jobs.keys().next().value;
     if (!oldest) break;
