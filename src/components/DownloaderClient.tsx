@@ -19,17 +19,15 @@ interface VideoInfo {
 }
 
 const FALLBACK_VIDEO_FORMATS: VideoFormat[] = [
-  { format_id: "best", ext: "mp4", resolution: "Best Video Quality", filesize: null, kind: "video" },
-  { format_id: "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best", ext: "mp4", resolution: "1080p Full HD", filesize: null, kind: "video" },
-  { format_id: "bestvideo[height<=720]+bestaudio/best[height<=720]/best", ext: "mp4", resolution: "720p HD", filesize: null, kind: "video" },
-  { format_id: "bestvideo[height<=480]+bestaudio/best[height<=480]/best", ext: "mp4", resolution: "480p SD", filesize: null, kind: "video" },
-  { format_id: "bestvideo[height<=360]+bestaudio/best[height<=360]/best", ext: "mp4", resolution: "360p", filesize: null, kind: "video" },
+  { format_id: "h1080", ext: "mp4", resolution: "1080p (Full HD)", filesize: null, kind: "video" },
+  { format_id: "h720", ext: "mp4", resolution: "720p (HD)", filesize: null, kind: "video" },
+  { format_id: "h480", ext: "mp4", resolution: "480p", filesize: null, kind: "video" },
+  { format_id: "h360", ext: "mp4", resolution: "360p", filesize: null, kind: "video" },
 ];
 
 const AUDIO_FORMATS: VideoFormat[] = [
-  { format_id: "audio-best", ext: "mp3", resolution: "Audio Only — Best Quality", filesize: null, kind: "audio" },
-  { format_id: "bestaudio[abr<=128]/bestaudio/best", ext: "mp3", resolution: "Audio Only — 128 kbps", filesize: null, kind: "audio" },
-  { format_id: "bestaudio[abr<=64]/bestaudio/best", ext: "mp3", resolution: "Audio Only — 64 kbps", filesize: null, kind: "audio" },
+  { format_id: "audio-mp3", ext: "mp3", resolution: "Audio Only (MP3)", filesize: null, kind: "audio" },
+  { format_id: "audio-m4a", ext: "m4a", resolution: "Audio Only (M4A)", filesize: null, kind: "audio" },
 ];
 
 function formatSize(bytes: number | null): string {
@@ -75,7 +73,6 @@ export function DownloaderClient() {
   const [error, setError] = useState<string | null>(null);
   const [savedFile, setSavedFile] = useState<string | null>(null);
 
-  const abortRef = useRef<AbortController | null>(null);
   const pollRef = useRef<number | null>(null);
 
   const selectableFormats = useMemo<VideoFormat[]>(() => {
@@ -84,7 +81,7 @@ export function DownloaderClient() {
     const combined: VideoFormat[] = [];
     if (rawFormats.length > 0) {
       for (const f of rawFormats) {
-        if (!f?.format_id || seenIds.has(f.format_id)) continue;
+        if (!f?.format_id || f.format_id === "best" || seenIds.has(f.format_id)) continue;
         seenIds.add(f.format_id);
         const isAudio =
           f.kind === "audio" ||
@@ -94,7 +91,6 @@ export function DownloaderClient() {
       }
     } else {
       for (const f of FALLBACK_VIDEO_FORMATS) {
-        if (f.format_id === "best") continue;
         seenIds.add(f.format_id);
         combined.push(f);
       }
@@ -145,17 +141,19 @@ export function DownloaderClient() {
   useEffect(() => {
     if (!modalOpen) return;
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape" && !streaming) setModalOpen(false);
+      if (e.key === "Escape") setModalOpen(false);
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [modalOpen, streaming]);
+  }, [modalOpen]);
 
   async function handleFetch(e: React.FormEvent) {
     e.preventDefault();
     const cleanUrl = url.trim();
     if (!cleanUrl) return;
 
+    stopPolling();
+    setStreaming(false);
     setError(null); setSavedFile(null); setStatusNote(null); setInfo(null);
     setModalOpen(false); setThumbBroken(false); setFormatId("best");
     setTotal(null); setReceived(0); setServerPct(null); setSpeedMBps(0); setEtaText(null);
@@ -194,138 +192,84 @@ export function DownloaderClient() {
     }
   }
 
-  async function handleDownload() {
+  function handleDownload() {
     const cleanUrl = url.trim();
     if (!cleanUrl) return;
 
     stopPolling();
-    setError(null); setSavedFile(null); setStatusNote("Connecting...");
-    setStreaming(true); setReceived(0); setServerPct(null);
-    setSpeedMBps(0); setEtaText(null); setElapsedSec(0);
+    setError(null);
+    setSavedFile(null);
+    setStatusNote("Preparing media for browser download...");
+    setStreaming(true);
+    setReceived(0);
+    setServerPct(null);
+    setSpeedMBps(0);
+    setEtaText(null);
+    setElapsedSec(0);
 
     const chosen = formatId === "best" ? undefined : selectableFormats.find((f) => f.format_id === formatId);
-    const isAudioSelection = formatId === "audio-best" || formatId.startsWith("bestaudio") || chosen?.kind === "audio";
+    const isAudioSelection =
+      formatId === "audio-mp3" ||
+      formatId === "audio-m4a" ||
+      formatId === "audio-best" ||
+      formatId.startsWith("bestaudio") ||
+      chosen?.kind === "audio";
     const chosenExt = chosen?.ext || (isAudioSelection ? "mp3" : "mp4");
     setTotal(chosen?.filesize && chosen.filesize > 0 ? chosen.filesize : null);
 
-    const controller = new AbortController();
-    abortRef.current = controller;
     const jobId = makeJobId();
-    let streamingPhaseStarted = false;
+    const params = new URLSearchParams({
+      url: cleanUrl,
+      format_id: formatId,
+      title: info?.title || (isAudioSelection ? "audio" : "video"),
+      ext: chosenExt,
+      job: jobId,
+    });
+    const downloadUrl = `/api/download?${params.toString()}`;
 
+    // Trigger browser's OWN native download manager (continues in background even if minimized or navigated back!)
+    const iframe = document.createElement("iframe");
+    iframe.style.display = "none";
+    iframe.src = downloadUrl;
+    document.body.appendChild(iframe);
+    window.setTimeout(() => {
+      try {
+        document.body.removeChild(iframe);
+      } catch {}
+    }, 30 * 60 * 1000);
+
+    // Poll live server progress so the green bar & MB/MB/s update in real time
     pollRef.current = window.setInterval(async () => {
-      if (streamingPhaseStarted) return;
       try {
         const pRes = await fetch(`/api/progress?id=${encodeURIComponent(jobId)}`, { cache: "no-store" });
-        if (!pRes.ok || streamingPhaseStarted) return;
+        if (!pRes.ok) return;
         const p = await pRes.json();
-        if (streamingPhaseStarted) return;
+
+        if (p.stage === "error") {
+          stopPolling();
+          setStreaming(false);
+          setStatusNote(null);
+          setError(p.error || "Download failed. Please try another quality.");
+          return;
+        }
+
         if (typeof p.statusText === "string" && p.statusText) setStatusNote(p.statusText);
         if (typeof p.downloadedBytes === "number" && p.downloadedBytes > 0) setReceived(p.downloadedBytes);
         if (typeof p.totalBytes === "number" && p.totalBytes > 0) setTotal(p.totalBytes);
-        if (typeof p.percent === "number") setServerPct(Math.min(99, Math.max(0, p.percent)));
+        if (typeof p.percent === "number") setServerPct(Math.min(100, Math.max(0, p.percent)));
         if (typeof p.speedMBps === "number" && p.speedMBps >= 0) setSpeedMBps(p.speedMBps);
         setEtaText(typeof p.eta === "string" && p.eta ? p.eta : null);
-      } catch {}
-    }, 400);
 
-    try {
-      const params = new URLSearchParams({
-        url: cleanUrl,
-        format_id: formatId,
-        title: info?.title || (isAudioSelection ? "audio" : "video"),
-        ext: chosenExt,
-        job: jobId,
-      });
-
-      const res = await fetch(`/api/download?${params.toString()}`, { signal: controller.signal });
-      const contentTypeHeader = res.headers.get("Content-Type") || "";
-      if (!res.ok || contentTypeHeader.includes("application/json")) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData?.error || `Download failed (${res.status}).`);
-      }
-
-      streamingPhaseStarted = true;
-      stopPolling();
-
-      const contentLenHeader = res.headers.get("Content-Length");
-      let totalBytes: number | null = chosen?.filesize && chosen.filesize > 0 ? chosen.filesize : null;
-      if (contentLenHeader) {
-        const parsedLen = Number(contentLenHeader);
-        if (Number.isFinite(parsedLen) && parsedLen > 0) {
-          totalBytes = parsedLen;
-          setTotal(parsedLen);
-        }
-      }
-
-      const disp = res.headers.get("Content-Disposition") || "";
-      const match = disp.match(/filename="([^"]+)"/);
-      const filename = match ? match[1] : `${isAudioSelection ? "audio" : "video"}.${chosenExt}`;
-
-      setStatusNote("Downloading to device...");
-      setEtaText(null);
-
-      const transferStart = performance.now();
-      let lastUiUpdate = 0;
-      let bytesReceived = 0;
-      const chunks: Uint8Array[] = [];
-
-      if (res.body) {
-        const reader = res.body.getReader();
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value && value.byteLength > 0) {
-            chunks.push(value);
-            bytesReceived += value.byteLength;
-            const now = performance.now();
-            if (now - lastUiUpdate >= 80) {
-              lastUiUpdate = now;
-              const elapsed = Math.max(0.1, (now - transferStart) / 1000);
-              setReceived(bytesReceived);
-              setSpeedMBps(bytesReceived / (1024 * 1024) / elapsed);
-              if (totalBytes && totalBytes > 0) {
-                setServerPct(Math.min(100, Math.round((bytesReceived / totalBytes) * 100)));
-              }
-            }
+        if (p.stage === "streaming" || p.stage === "done" || p.done) {
+          if (p.stage === "done" || p.done) {
+            stopPolling();
+            setStreaming(false);
+            setStatusNote(null);
+            setSavedFile(info?.title ? `${info.title}.${chosenExt}` : `media.${chosenExt}`);
           }
         }
-      } else {
-        const arr = new Uint8Array(await res.arrayBuffer());
-        chunks.push(arr);
-        bytesReceived = arr.byteLength;
-      }
-
-      if (bytesReceived === 0) throw new Error("No media data received. Please try another quality.");
-
-      const finalElapsed = Math.max(0.1, (performance.now() - transferStart) / 1000);
-      setReceived(bytesReceived);
-      setTotal(bytesReceived);
-      setServerPct(100);
-      setSpeedMBps(bytesReceived / (1024 * 1024) / finalElapsed);
-      setStatusNote("Saving file...");
-
-      const mimeType = contentTypeHeader || (isAudioSelection ? "audio/mp4" : "video/mp4");
-      const blob = new Blob(chunks as BlobPart[], { type: mimeType });
-      const blobUrl = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = blobUrl;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 8000);
-
-      setSavedFile(filename);
-      setStatusNote(null);
-    } catch (err: any) {
-      setStatusNote(null);
-      setError(err?.name === "AbortError" ? "Download cancelled." : err?.message || "Download failed.");
-    } finally {
-      stopPolling();
-      setStreaming(false);
-      abortRef.current = null;
-    }
+      } catch {}
+    }, 450);
   }
 
   const pct =
@@ -352,12 +296,12 @@ export function DownloaderClient() {
             placeholder="Paste YouTube, TikTok, Instagram, Facebook, Snapchat, Twitch, LinkedIn, or X (Twitter) URL..."
             value={url}
             onChange={(e) => setUrl(e.target.value)}
-            disabled={loading || streaming}
+            disabled={loading}
             className="min-h-[46px] min-w-0 flex-1 rounded-xl border border-slate-300 bg-slate-50 px-4 py-3 text-base text-slate-900 placeholder:text-slate-400 focus:border-indigo-600 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-100 sm:text-sm"
           />
           <button
             type="submit"
-            disabled={loading || streaming}
+            disabled={loading}
             className="min-h-[46px] w-full shrink-0 rounded-xl bg-indigo-600 px-6 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-700 active:scale-[0.99] disabled:opacity-50 sm:w-auto"
           >
             {loading ? "Fetching..." : "Fetch Video"}
@@ -371,7 +315,7 @@ export function DownloaderClient() {
 
       {savedFile && !modalOpen && (
         <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3.5 text-sm text-emerald-800">
-          Downloaded: <strong className="break-all">{savedFile}</strong>
+          Sent to browser Downloads: <strong className="break-all">{savedFile}</strong>
         </div>
       )}
 
@@ -407,7 +351,7 @@ export function DownloaderClient() {
           aria-modal="true"
           aria-labelledby="quality-modal-title"
           className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/50 p-2 backdrop-blur-sm sm:items-center sm:p-4"
-          onClick={(e) => { if (e.target === e.currentTarget && !streaming) setModalOpen(false); }}
+          onClick={(e) => { if (e.target === e.currentTarget) setModalOpen(false); }}
         >
           <div className="max-h-[90dvh] w-full max-w-md space-y-4 overflow-y-auto rounded-2xl border border-indigo-100 bg-white p-4 shadow-2xl sm:p-5">
             <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-3">
@@ -417,10 +361,9 @@ export function DownloaderClient() {
               </div>
               <button
                 type="button"
-                disabled={streaming}
                 onClick={() => setModalOpen(false)}
                 aria-label="Close popup"
-                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-100 disabled:opacity-40"
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-100"
               >
                 ✕
               </button>
@@ -471,7 +414,7 @@ export function DownloaderClient() {
             {error && <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-red-700">{error}</div>}
             {savedFile && (
               <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800">
-                Downloaded: <strong className="break-all">{savedFile}</strong>
+                Download finished! Check your browser&apos;s <strong>Downloads</strong> list: <strong className="break-all">{savedFile}</strong>
               </div>
             )}
 
@@ -479,7 +422,7 @@ export function DownloaderClient() {
               <div className="space-y-2 rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="font-medium text-slate-700">
-                    {statusNote || "Downloading..."} ({elapsedSec}s{etaText ? ` • ETA ${etaText}` : ""})
+                    {statusNote || "Preparing..."} ({elapsedSec}s{etaText ? ` • ETA ${etaText}` : ""})
                   </span>
                   <span className="font-mono font-bold text-emerald-800">
                     {receivedMB} MB{totalMB ? ` / ${totalMB} MB` : ""}{pct !== null ? ` (${pct}%)` : ""}
@@ -494,7 +437,7 @@ export function DownloaderClient() {
                 </div>
                 <div className="flex items-center justify-between text-[11px] font-medium text-emerald-700">
                   <span>Speed: {speedMBps.toFixed(2)} MB/s</span>
-                  <span>{pct !== null && pct > 0 ? `${pct}% complete` : "Preparing stream..."}</span>
+                  <span>Starts in browser Downloads bar</span>
                 </div>
               </div>
             )}
@@ -505,8 +448,8 @@ export function DownloaderClient() {
                   Download
                 </button>
               ) : (
-                <button type="button" onClick={() => { stopPolling(); abortRef.current?.abort(); }} className="min-h-[46px] w-full rounded-xl bg-red-600 py-2.5 text-sm font-semibold text-white transition hover:bg-red-700">
-                  Cancel Download
+                <button type="button" onClick={() => setModalOpen(false)} className="min-h-[46px] w-full rounded-xl bg-slate-800 py-2.5 text-sm font-semibold text-white transition hover:bg-slate-900">
+                  Hide Popup (Download Continues)
                 </button>
               )}
             </div>

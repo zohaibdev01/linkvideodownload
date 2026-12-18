@@ -8,7 +8,7 @@ export const YTDLP_FETCH_TIMEOUT_MS = Number(
 );
 
 export const YTDLP_DOWNLOAD_TIMEOUT_MS = Number(
-  process.env.YTDLP_DOWNLOAD_TIMEOUT_MS || 10 * 60_000
+  process.env.YTDLP_DOWNLOAD_TIMEOUT_MS || 30 * 60_000
 );
 
 export const MAX_CONCURRENT_YTDLP = Math.max(

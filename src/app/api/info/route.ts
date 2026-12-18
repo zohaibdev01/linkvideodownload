@@ -1,4 +1,4 @@
-﻿import { NextRequest, NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { spawn } from "child_process";
 import { validateVideoUrl, mapYtDlpError } from "@/lib/ytdlp-helpers";
 import { resolveYtDlpBinary } from "@/lib/ytdlp-binary";
@@ -14,10 +14,21 @@ import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const MAX_FORMAT_SIZE = 500 * 1024 * 1024;
+const MAX_FORMAT_SIZE = Number(process.env.MAX_DOWNLOAD_MB || 2048) * 1024 * 1024;
 const MAX_INFO_OUTPUT = 20 * 1024 * 1024;
 const CACHE_TTL_MS = 10 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 300;
+const STANDARD_HEIGHTS = [2160, 1440, 1080, 720, 480, 360, 240] as const;
+
+const HEIGHT_LABELS: Record<number, string> = {
+  2160: "2160p (4K)",
+  1440: "1440p (2K)",
+  1080: "1080p (Full HD)",
+  720: "720p (HD)",
+  480: "480p",
+  360: "360p",
+  240: "240p",
+};
 
 type InfoPayload = {
   title: string;
@@ -156,39 +167,105 @@ function buildInfoPayload(info: any): InfoPayload {
     return !size || size <= MAX_FORMAT_SIZE;
   });
 
-  const videoFormats = usableFormats
-    .filter((f) => f.vcodec && f.vcodec !== "none")
-    .map((f) => ({
-      format_id: String(f.format_id),
-      ext: String(f.ext || "mp4"),
-      resolution: f.resolution || (f.height ? `${f.height}p` : "Video"),
-      height: typeof f.height === "number" ? f.height : null,
-      fps: typeof f.fps === "number" ? f.fps : null,
-      filesize: f.filesize || f.filesize_approx || null,
-      format_note: String(f.format_note || ""),
-      has_audio: Boolean(f.acodec && f.acodec !== "none"),
-      has_video: true,
-    }))
-    .sort((a, b) => (b.height || 0) - (a.height || 0) || (b.fps || 0) - (a.fps || 0));
+  const videoCandidates = usableFormats.filter(
+    (f) => f.vcodec && f.vcodec !== "none" && typeof f.height === "number" && f.height > 0,
+  );
+  const rawAudioCandidates = usableFormats.filter(
+    (f) => f.acodec && f.acodec !== "none" && (!f.vcodec || f.vcodec === "none"),
+  );
 
-  const audioFormats = usableFormats
-    .filter((f) => f.acodec && f.acodec !== "none" && (!f.vcodec || f.vcodec === "none"))
-    .map((f) => ({
-      format_id: String(f.format_id),
-      ext: String(f.ext || "m4a"),
-      resolution: "Audio only",
-      filesize: f.filesize || f.filesize_approx || null,
-      format_note: String(f.format_note || ""),
+  const bestAudio = rawAudioCandidates
+    .slice()
+    .sort((a, b) => Number(b.abr || b.tbr || 0) - Number(a.abr || a.tbr || 0))[0];
+  const audioSizeEstimate = Number(bestAudio?.filesize || bestAudio?.filesize_approx || 0);
+
+  const availableHeights = new Set<number>(
+    videoCandidates.map((f) => Number(f.height)).filter((h) => Number.isFinite(h)),
+  );
+
+  const cleanVideoFormats: InfoPayload["formats"] = [];
+
+  for (const targetHeight of STANDARD_HEIGHTS) {
+    const matching = videoCandidates.filter((f) => {
+      const h = Number(f.height);
+      return h === targetHeight || (h >= targetHeight - 20 && h <= targetHeight + 20);
+    });
+    if (matching.length === 0) continue;
+
+    matching.sort((a, b) => {
+      const aMp4 = String(a.ext).toLowerCase() === "mp4" ? 1 : 0;
+      const bMp4 = String(b.ext).toLowerCase() === "mp4" ? 1 : 0;
+      if (bMp4 !== aMp4) return bMp4 - aMp4;
+      const aAudio = a.acodec && a.acodec !== "none" ? 1 : 0;
+      const bAudio = b.acodec && b.acodec !== "none" ? 1 : 0;
+      if (bAudio !== aAudio) return bAudio - aAudio;
+      return Number(b.fps || 0) - Number(a.fps || 0);
+    });
+
+    const pick = matching[0];
+    const videoSize = Number(pick.filesize || pick.filesize_approx || 0);
+    const hasEmbeddedAudio = Boolean(pick.acodec && pick.acodec !== "none");
+    const totalSize = videoSize > 0
+      ? videoSize + (hasEmbeddedAudio ? 0 : audioSizeEstimate)
+      : null;
+
+    cleanVideoFormats.push({
+      format_id: `h${targetHeight}`,
+      ext: "mp4",
+      resolution: HEIGHT_LABELS[targetHeight] || `${targetHeight}p`,
+      height: targetHeight,
+      fps: typeof pick.fps === "number" ? Math.round(pick.fps) : null,
+      filesize: totalSize && totalSize <= MAX_FORMAT_SIZE ? totalSize : null,
+      format_note: targetHeight >= 1080 ? "MP4 • Audio + Video" : "MP4",
       has_audio: true,
-      has_video: false,
-    }));
+      has_video: true,
+    });
+  }
+
+  if (cleanVideoFormats.length === 0 && availableHeights.size > 0) {
+    cleanVideoFormats.push({
+      format_id: "best",
+      ext: "mp4",
+      resolution: "Best Quality (HD)",
+      height: Math.max(...Array.from(availableHeights)),
+      fps: null,
+      filesize: null,
+      format_note: "MP4 • Audio + Video",
+      has_audio: true,
+      has_video: true,
+    });
+  }
+
+  const audioFormats: InfoPayload["audioFormats"] =
+    rawAudioCandidates.length > 0 || videoCandidates.length > 0
+      ? [
+          {
+            format_id: "audio-mp3",
+            ext: "mp3",
+            resolution: "Audio Only (MP3)",
+            filesize: audioSizeEstimate > 0 ? audioSizeEstimate : null,
+            format_note: "Best Quality",
+            has_audio: true,
+            has_video: false,
+          },
+          {
+            format_id: "audio-m4a",
+            ext: "m4a",
+            resolution: "Audio Only (M4A)",
+            filesize: audioSizeEstimate > 0 ? audioSizeEstimate : null,
+            format_note: "Original Audio",
+            has_audio: true,
+            has_video: false,
+          },
+        ]
+      : [];
 
   return {
     title: String(info.title || "Media"),
     thumbnail: typeof info.thumbnail === "string" ? info.thumbnail : null,
     duration: typeof info.duration === "number" ? info.duration : null,
     extractor: String(info.extractor_key || info.extractor || "Media"),
-    formats: videoFormats,
+    formats: cleanVideoFormats,
     audioFormats,
     audio_only_available: audioFormats.length > 0,
   };
