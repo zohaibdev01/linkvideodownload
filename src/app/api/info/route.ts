@@ -10,14 +10,15 @@ import {
   YTDLP_FETCH_TIMEOUT_MS,
 } from "@/lib/ytdlp-options";
 import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
+import { isHostInCooldown, markHostCooldown, waitForPoliteSlot } from "@/lib/request-guard";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const MAX_FORMAT_SIZE = Number(process.env.MAX_DOWNLOAD_MB || 2048) * 1024 * 1024;
 const MAX_INFO_OUTPUT = 20 * 1024 * 1024;
-const CACHE_TTL_MS = 10 * 60 * 1000;
-const MAX_CACHE_ENTRIES = 300;
+const CACHE_TTL_MS = 15 * 60 * 1000;
+const MAX_CACHE_ENTRIES = 1000;
 const STANDARD_HEIGHTS = [2160, 1440, 1080, 720, 480, 360, 240] as const;
 
 const HEIGHT_LABELS: Record<number, string> = {
@@ -58,7 +59,8 @@ type InfoPayload = {
   audio_only_available: boolean;
 };
 
-const infoCache = new Map<string, { payload: InfoPayload; expiresAt: number }>();
+const gInfo = globalThis as typeof globalThis & { __lvdInfoCache?: Map<string, { payload: InfoPayload; expiresAt: number }> };
+const infoCache = gInfo.__lvdInfoCache ?? (gInfo.__lvdInfoCache = new Map<string, { payload: InfoPayload; expiresAt: number }>());
 const inFlightRequests = new Map<
   string,
   Promise<{ ok: true; payload: InfoPayload } | { ok: false; status: number; error: string }>
@@ -304,17 +306,23 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(shared.payload, { headers: { "Cache-Control": "no-store, max-age=0", "X-Cache": "COALESCED", "X-Content-Type-Options": "nosniff" } });
   }
 
+  const cd = isHostInCooldown(targetUrl);
+  if (cd.cooling) {
+    return NextResponse.json({ error: `This platform is temporarily rate-limited. Retry in ${cd.retryAfterSec}s.` }, { status: 429, headers: { "Retry-After": String(cd.retryAfterSec) } });
+  }
   if (!acquireYtDlpSlot()) {
     return NextResponse.json({ error: "The server is busy. Please try again shortly." }, { status: 503 });
   }
 
   const fetchPromise = (async (): Promise<{ ok: true; payload: InfoPayload } | { ok: false; status: number; error: string }> => {
     try {
+      await waitForPoliteSlot();
       const result = await runYtDlpInfo(resolveYtDlpBinary(), targetUrl, browserCookie, req.signal);
       if (result.spawnError) return { ok: false, status: result.spawnError === "Request cancelled." ? 499 : 500, error: result.spawnError };
       if (result.timedOut) return { ok: false, status: 504, error: "Media information lookup timed out. Try again." };
       if (!result.ok || !result.stdout) {
         const mapped = mapYtDlpError(result.stderr);
+        if (mapped.status === 429) markHostCooldown(targetUrl);
         return { ok: false, status: mapped.status, error: mapped.message };
       }
       let info: any;

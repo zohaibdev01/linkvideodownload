@@ -1,4 +1,4 @@
-﻿export type DownloadStage = "preparing" | "downloading" | "merging" | "streaming" | "done" | "error";
+export type DownloadStage = "preparing" | "downloading" | "merging" | "streaming" | "done" | "error";
 
 export interface DownloadJobProgress {
   stage: DownloadStage;
@@ -18,7 +18,12 @@ export interface DownloadJobProgress {
 const JOB_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
 const JOB_TTL_MS = 10 * 60 * 1000;
 const MAX_JOBS = 500;
-const jobs = new Map<string, DownloadJobProgress>();
+const globalForJobs = globalThis as typeof globalThis & {
+  __lvdDownloadJobs?: Map<string, DownloadJobProgress>;
+};
+const jobs =
+  globalForJobs.__lvdDownloadJobs ??
+  (globalForJobs.__lvdDownloadJobs = new Map<string, DownloadJobProgress>());
 
 function pruneJobs(now: number) {
   jobs.forEach((job, id) => {

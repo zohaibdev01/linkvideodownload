@@ -227,16 +227,18 @@ export function DownloaderClient() {
     });
     const downloadUrl = `/api/download?${params.toString()}`;
 
-    // Trigger browser's OWN native download manager (continues in background even if minimized or navigated back!)
-    const iframe = document.createElement("iframe");
-    iframe.style.display = "none";
-    iframe.src = downloadUrl;
-    document.body.appendChild(iframe);
+    // Trigger Chrome's OWN native download manager via real anchor click (appears directly in chrome://downloads)
+    const a = document.createElement("a");
+    a.href = downloadUrl;
+    a.rel = "noopener";
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
     window.setTimeout(() => {
       try {
-        document.body.removeChild(iframe);
+        document.body.removeChild(a);
       } catch {}
-    }, 30 * 60 * 1000);
+    }, 1000);
 
     // Poll live server progress so the green bar & MB/MB/s update in real time
     pollRef.current = window.setInterval(async () => {
@@ -266,6 +268,8 @@ export function DownloaderClient() {
             setStreaming(false);
             setStatusNote(null);
             setSavedFile(info?.title ? `${info.title}.${chosenExt}` : `media.${chosenExt}`);
+            setModalOpen(false);
+            window.scrollTo({ top: 0, behavior: "smooth" });
           }
         }
       } catch {}
@@ -311,12 +315,6 @@ export function DownloaderClient() {
 
       {error && !modalOpen && (
         <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-3.5 text-sm text-red-700">{error}</div>
-      )}
-
-      {savedFile && !modalOpen && (
-        <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3.5 text-sm text-emerald-800">
-          Sent to browser Downloads: <strong className="break-all">{savedFile}</strong>
-        </div>
       )}
 
       {info && !modalOpen && (

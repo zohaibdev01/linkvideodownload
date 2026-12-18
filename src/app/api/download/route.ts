@@ -16,6 +16,7 @@ import {
   YTDLP_DOWNLOAD_TIMEOUT_MS,
 } from "@/lib/ytdlp-options";
 import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
+import { isHostInCooldown, markHostCooldown, waitForPoliteSlot } from "@/lib/request-guard";
 import {
   failJobProgress,
   finishJobProgress,
@@ -161,6 +162,10 @@ export async function GET(req: NextRequest) {
   const isAudio = format.isAudio;
   const browserCookie = sanitizeBrowserCookieSource(params.get("browser"));
 
+  const cd = isHostInCooldown(targetUrl);
+  if (cd.cooling) {
+    return NextResponse.json({ error: `This platform is temporarily rate-limited. Retry in ${cd.retryAfterSec}s.` }, { status: 429, headers: { "Retry-After": String(cd.retryAfterSec) } });
+  }
   if (!acquireYtDlpSlot()) {
     return NextResponse.json({ error: "The server is busy with active downloads. Please try again shortly." }, { status: 503 });
   }
@@ -216,6 +221,7 @@ export async function GET(req: NextRequest) {
     }
     args.push("--", targetUrl);
 
+    await waitForPoliteSlot();
     const result = await runYtDlp(resolveYtDlpBinary(), args, req.signal, jobId);
     if (result.cancelled || req.signal.aborted) {
       if (jobId) failJobProgress(jobId, "Download cancelled.");
@@ -233,6 +239,7 @@ export async function GET(req: NextRequest) {
     }
     if (result.code !== 0) {
       const mapped = mapYtDlpError(result.stderr);
+      if (mapped.status === 429) markHostCooldown(targetUrl);
       if (jobId) failJobProgress(jobId, mapped.message);
       return NextResponse.json({ error: mapped.message }, { status: mapped.status });
     }
